@@ -1,12 +1,32 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useState, useEffect, useRef, type FormEvent } from "react";
 import { ArrowRight, ChevronDown, Spinner } from "@/components/icons";
 import { site } from "@/content/site";
-import { isProjectType, projectTypes, stages, timings, type ContactErrors, type ProjectType } from "@/lib/contact";
+import {
+  isProjectType,
+  projectTypes,
+  stages,
+  timings,
+  type ContactErrors,
+  type ProjectType,
+} from "@/lib/contact";
 
-type Status = { state: "idle" | "sending" } | { state: "sent"; email: string } | { state: "error" };
+type Status =
+  | { state: "idle" | "sending" }
+  | { state: "sent"; email: string }
+  | { state: "error" };
+
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (container: string | HTMLElement, options: Record<string, unknown>) => string;
+      remove: (widgetId: string) => void;
+      reset: (widgetId: string) => void;
+    };
+  }
+}
 
 const field =
   "w-full rounded-xl border border-btn2-line bg-field px-4 text-base text-text placeholder:text-[#7D8594] aria-[invalid=true]:border-[#F2879F] focus-visible:outline-offset-2";
@@ -41,24 +61,123 @@ export function ContactForm({
   const [status, setStatus] = useState<Status>(initialStatus);
   const [errors, setErrors] = useState<ContactErrors>({});
 
+  // Controlled form state for state preservation on error
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [stage, setStage] = useState<string>(stages[0]);
+  const [timing, setTiming] = useState<string>(timings[0]);
+  const [message, setMessage] = useState("");
+  const [website, setWebsite] = useState("");
+  const [companyFax, setCompanyFax] = useState(""); // Honeypot
+
+  // Layer 2: Time-to-Submit (Dwell Time) tracking
+  const [formLoadedAt] = useState(() => Date.now());
+
+  // Layer 3: Cloudflare Turnstile
+  const turnstileSiteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
+  const [turnstileToken, setTurnstileToken] = useState<string>("");
+  const widgetIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!turnstileSiteKey) return;
+    const scriptId = "cf-turnstile-script";
+
+    const renderWidget = () => {
+      if (window.turnstile && document.getElementById("turnstile-widget")) {
+        try {
+          if (widgetIdRef.current !== null) {
+            window.turnstile.remove(widgetIdRef.current);
+          }
+          widgetIdRef.current = window.turnstile.render("#turnstile-widget", {
+            sitekey: turnstileSiteKey,
+            callback: (token: unknown) => {
+              if (typeof token === "string") {
+                setTurnstileToken(token);
+                if (errors.turnstile) {
+                  setErrors((prev) => ({ ...prev, turnstile: undefined }));
+                }
+              }
+            },
+            "expired-callback": () => {
+              setTurnstileToken("");
+            },
+            "error-callback": () => {
+              setTurnstileToken("");
+            },
+          });
+        } catch (e) {
+          console.error("Turnstile render error:", e);
+        }
+      }
+    };
+
+    if (!document.getElementById(scriptId)) {
+      const script = document.createElement("script");
+      script.id = scriptId;
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      script.defer = true;
+      script.onload = renderWidget;
+      document.body.appendChild(script);
+    } else {
+      renderWidget();
+    }
+
+    return () => {
+      if (widgetIdRef.current !== null && window.turnstile) {
+        try {
+          window.turnstile.remove(widgetIdRef.current);
+        } catch {}
+      }
+    };
+  }, [turnstileSiteKey, errors.turnstile]);
+
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.currentTarget));
+
+    if (turnstileSiteKey && !turnstileToken) {
+      setErrors((prev) => ({
+        ...prev,
+        turnstile: "Please complete the human verification check.",
+      }));
+      return;
+    }
+
     setStatus({ state: "sending" });
     setErrors({});
+
     try {
       const res = await fetch("/api/contact", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...data, type }),
+        body: JSON.stringify({
+          type,
+          name,
+          email,
+          stage,
+          timing,
+          message,
+          website,
+          company_fax: companyFax,
+          formLoadedAt,
+          turnstileToken,
+        }),
       });
       const body = await res.json().catch(() => ({}));
       if (res.ok) {
-        setStatus({ state: "sent", email: String(data.email ?? "") });
+        setStatus({ state: "sent", email });
         return;
       }
       if (res.status === 400 && body.fields) {
         setErrors(body.fields);
+        setStatus({ state: "idle" });
+        return;
+      }
+      if (res.status === 403) {
+        setErrors((prev) => ({
+          ...prev,
+          turnstile: typeof body.message === "string" ? body.message : "Verification failed. Please retry.",
+        }));
         setStatus({ state: "idle" });
         return;
       }
@@ -81,16 +200,22 @@ export function ContactForm({
       </span>
     ) : null;
 
-  const box = "flex min-w-0 flex-[1_1_480px] flex-col gap-[26px] rounded-[28px] border border-line bg-surface p-6 md:rounded-[32px] md:p-10";
+  const box =
+    "flex min-w-0 flex-[1_1_480px] flex-col gap-[26px] rounded-[28px] border border-line bg-surface p-6 md:rounded-[32px] md:p-10";
 
   if (status.state === "sent") {
     return (
       <div className={box} role="status">
-        <h2 className="text-[28px] leading-[1.15] font-extrabold tracking-[-0.02em]">Message sent.</h2>
+        <h2 className="text-[28px] leading-[1.15] font-extrabold tracking-[-0.02em]">
+          Message sent.
+        </h2>
         <p className="text-lg leading-[1.6] text-body">
-          I&apos;ll reply to {status.email ? <strong className="text-text">{status.email}</strong> : "you"} within a day. If
-          it&apos;s urgent,{" "}
-          <a href={`https://wa.me/${site.whatsapp}`} className="font-semibold text-accent underline underline-offset-2">
+          I&apos;ll reply to {email ? <strong className="text-text">{email}</strong> : "you"} within
+          a day. If it&apos;s urgent,{" "}
+          <a
+            href={`https://wa.me/${site.whatsapp}`}
+            className="font-semibold text-accent underline underline-offset-2"
+          >
             WhatsApp
           </a>{" "}
           is the fastest way to reach me.
@@ -150,10 +275,14 @@ export function ContactForm({
             autoComplete="name"
             required
             maxLength={120}
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              clearError("name");
+            }}
             placeholder="Alex Johnson"
             aria-invalid={Boolean(errors.name)}
             aria-describedby={describe("name")}
-            onInput={() => clearError("name")}
             className={`${field} h-[52px]`}
             {...({ toolparamdescription: "Sender full name" })}
           />
@@ -170,10 +299,14 @@ export function ContactForm({
             autoComplete="email"
             required
             maxLength={200}
+            value={email}
+            onChange={(e) => {
+              setEmail(e.target.value);
+              clearError("email");
+            }}
             placeholder="alex@company.com"
             aria-invalid={Boolean(errors.email)}
             aria-describedby={describe("email")}
-            onInput={() => clearError("email")}
             className={`${field} h-[52px]`}
             {...({ toolparamdescription: "Sender contact email address" })}
           />
@@ -182,8 +315,28 @@ export function ContactForm({
       </div>
 
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-4">
-        <Select id="c-stage" name="stage" label="Where is the app now?" options={stages} />
-        <Select id="c-time" name="timing" label="When do you want to start?" options={timings} />
+        <Select
+          id="c-stage"
+          name="stage"
+          label="Where is the app now?"
+          options={stages}
+          value={stage}
+          onChange={(v) => {
+            setStage(v);
+            clearError("stage");
+          }}
+        />
+        <Select
+          id="c-time"
+          name="timing"
+          label="When do you want to start?"
+          options={timings}
+          value={timing}
+          onChange={(v) => {
+            setTiming(v);
+            clearError("timing");
+          }}
+        />
       </div>
 
       <div className="flex flex-col gap-2">
@@ -196,21 +349,74 @@ export function ContactForm({
           rows={6}
           required
           maxLength={5000}
+          value={message}
+          onChange={(e) => {
+            setMessage(e.target.value);
+            clearError("message");
+          }}
           placeholder="What the app does, what's working, and what's in the way."
           aria-invalid={Boolean(errors.message)}
           aria-describedby={describe("message")}
-          onInput={() => clearError("message")}
           className={`${field} resize-y py-3.5 leading-normal`}
           {...({ toolparamdescription: "Detailed description of the mobile app project or inquiry" })}
         />
         {errorText("message")}
       </div>
 
-      {/* Honeypot: hidden from people and assistive tech, tempting to bots. */}
-      <div aria-hidden="true" className="absolute -left-[9999px] h-px w-px overflow-hidden">
-        <label htmlFor="c-website">Website</label>
-        <input id="c-website" name="website" type="text" tabIndex={-1} autoComplete="off" />
+      <div className="flex flex-col gap-2">
+        <label htmlFor="c-website" className="text-[15px] font-semibold">
+          Website <span className="font-normal text-muted">(Optional)</span>
+        </label>
+        <input
+          id="c-website"
+          name="website"
+          type="text"
+          autoComplete="url"
+          maxLength={300}
+          value={website}
+          onChange={(e) => {
+            setWebsite(e.target.value);
+            clearError("website");
+          }}
+          placeholder="https://example.com"
+          aria-invalid={Boolean(errors.website)}
+          aria-describedby={describe("website")}
+          className={`${field} h-[52px]`}
+        />
+        {errorText("website")}
       </div>
+
+      {/* Layer 1: Honeypot Field (Invisible bot trap) */}
+      <div
+        aria-hidden="true"
+        style={{
+          position: "absolute",
+          left: "-9999px",
+          opacity: 0,
+          height: 0,
+          width: 0,
+          overflow: "hidden",
+        }}
+      >
+        <label htmlFor="c-fax">Company Fax</label>
+        <input
+          id="c-fax"
+          name="company_fax"
+          type="text"
+          tabIndex={-1}
+          autoComplete="off"
+          value={companyFax}
+          onChange={(e) => setCompanyFax(e.target.value)}
+        />
+      </div>
+
+      {/* Layer 3: Cloudflare Turnstile Widget */}
+      {turnstileSiteKey && (
+        <div className="flex flex-col gap-2">
+          <div id="turnstile-widget" />
+          {errorText("turnstile")}
+        </div>
+      )}
 
       {status.state === "error" && (
         <div
@@ -264,11 +470,15 @@ function Select({
   name,
   label,
   options,
+  value,
+  onChange,
 }: {
   id: string;
   name: string;
   label: string;
   options: readonly string[];
+  value: string;
+  onChange: (val: string) => void;
 }) {
   return (
     <div className="flex flex-col gap-2">
@@ -276,9 +486,17 @@ function Select({
         {label}
       </label>
       <span className="relative block">
-        <select id={id} name={name} className={`${field} h-[52px] cursor-pointer appearance-none pr-12`}>
+        <select
+          id={id}
+          name={name}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          className={`${field} h-[52px] cursor-pointer appearance-none pr-12`}
+        >
           {options.map((o) => (
-            <option key={o}>{o}</option>
+            <option key={o} value={o}>
+              {o}
+            </option>
           ))}
         </select>
         <ChevronDown
